@@ -111,7 +111,7 @@ class PublicOnlyResolver(AbstractResolver):
         await self._resolver.close()
 
 
-@register("astrbot_plugin_collectimage", "FineTortinita", "群聊图片收集插件", "v1.10.0")
+@register("astrbot_plugin_collectimage", "FineTortinita", "群聊图片收集插件", "v1.10.0+local.1")
 class CollectImagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -307,7 +307,10 @@ class CollectImagePlugin(Star):
                     return
             
             if image_url:
-                result = await self.analyze_image(image_url, event)
+                analysis_source = image_url
+                if local_path and os.path.isfile(local_path) and self._needs_vlm_format_conversion(local_path):
+                    analysis_source = local_path
+                result = await self.analyze_image(analysis_source, event)
                 
                 if result.get("filter_result") != "有效":
                     logger.info(f"[CollectImage] 图片无效，跳过: {result.get('reason')}")
@@ -1231,22 +1234,83 @@ class CollectImagePlugin(Star):
                 except OSError as e:
                     logger.debug(f"[CollectImage] 清理未入队临时图片失败: {cleanup_path}, {e}")
 
+    _VLM_SUPPORTED_FORMATS = {"JPEG", "PNG", "WEBP", "GIF"}
+
+    @classmethod
+    def _needs_vlm_format_conversion(cls, file_path: str) -> bool:
+        try:
+            with PILImage.open(file_path) as img:
+                fmt = (img.format or "").upper()
+                return bool(fmt) and fmt not in cls._VLM_SUPPORTED_FORMATS
+        except Exception:
+            return False
+
+    @classmethod
+    def _convert_image_for_vlm_sync(cls, source_path: str) -> Optional[str]:
+        """Convert non-VLM-native local images (e.g. AVIF/BMP/TIFF) to a temp PNG."""
+        if not os.path.isfile(source_path):
+            return None
+        try:
+            with PILImage.open(source_path) as img:
+                fmt = (img.format or "").upper()
+                if fmt in cls._VLM_SUPPORTED_FORMATS:
+                    return None
+                converted = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+                    tmp_path = tmp.name
+                converted.save(tmp_path, format="PNG")
+                return tmp_path
+        except Exception as e:
+            logger.warning(f"[CollectImage] 圖片轉檔 PNG 失敗 ({source_path}): {e}")
+            return None
+
+    @staticmethod
+    def _is_non_retryable_llm_error(exc: Exception) -> bool:
+        if getattr(exc, "status_code", None) == 400:
+            return True
+        msg = str(exc).lower()
+        return (
+            "error code: 400" in msg
+            or "unsupported image format" in msg
+            or "invalid_request_error" in msg
+        )
+
     async def _llm_generate_with_retry(self, provider_id: str, prompt: str, image_urls: list, max_retries: int = 2) -> str:
-        """带重试逻辑的 LLM 调用"""
-        for attempt in range(max_retries + 1):
-            try:
-                llm_resp = await self.context.llm_generate(
-                    chat_provider_id=provider_id,
-                    prompt=prompt,
-                    image_urls=image_urls,
-                )
-                return llm_resp.completion_text.strip()
-            except Exception as e:
-                if attempt < max_retries:
+        """带重试逻辑的 LLM 调用（自動將 AVIF 等非支援格式轉為暫存 PNG，遇 400 不重試）"""
+        prepared_urls: list[str] = []
+        temp_paths: list[str] = []
+        for raw in image_urls:
+            item = str(raw or "")
+            local_candidate = item[7:] if item.startswith("file://") else item
+            if local_candidate and not item.startswith(("http://", "https://")) and os.path.isfile(local_candidate):
+                converted = await asyncio.to_thread(self._convert_image_for_vlm_sync, local_candidate)
+                if converted:
+                    temp_paths.append(converted)
+                    prepared_urls.append(f"file://{converted}" if item.startswith("file://") else converted)
+                    continue
+            prepared_urls.append(item)
+
+        try:
+            for attempt in range(max_retries + 1):
+                try:
+                    llm_resp = await self.context.llm_generate(
+                        chat_provider_id=provider_id,
+                        prompt=prompt,
+                        image_urls=prepared_urls,
+                    )
+                    return llm_resp.completion_text.strip()
+                except Exception as e:
+                    if self._is_non_retryable_llm_error(e) or attempt >= max_retries:
+                        raise
                     logger.warning(f"[CollectImage] LLM 调用失败 (尝试 {attempt + 1}/{max_retries + 1}): {e}")
                     await asyncio.sleep(1)
-                else:
-                    raise
+        finally:
+            for tmp_path in temp_paths:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
 
     async def _analyze_image_content(self, provider_id: str, image_url: str) -> dict:
         """分析图片内容（标签、角色、描述）"""
@@ -1258,28 +1322,32 @@ class CollectImagePlugin(Star):
 1. 每个分类最多选择3个最相关的标签
 2. 只选择确实存在的特征，不要猜测
 3. 必须使用中文标签名返回（如"长发"、"金发"、"连衣裙"）
-4. 以JSON格式返回，格式如下：
-{{"gender": ["中文标签"], "hair": ["中文标签"], "eyes": ["中文标签"], "clothes": ["中文标签"], "pose": ["中文标签"], "style": ["中文标签"], "expression": ["中文标签"]}}
-如果某个分类没有匹配的标签，返回空列表。"""
+4. 同时识别角色名称；无法确定时填"未知"，不要根据外观猜角色。
+5. 用一句话描述主要内容，不超过30字。
+6. 只返回一个JSON对象，不要Markdown或其他解释。格式如下：
+{{"tags": {{"gender": [], "hair": [], "eyes": [], "clothes": [], "pose": [], "style": [], "expression": []}}, "character": "未知", "description": "图片描述"}}
+标签必须使用上述中文标签名，没有匹配的分类返回空列表。"""
 
-        tags_text = await self._llm_generate_with_retry(provider_id, match_prompt, [image_url])
-        try:
-            json_match = re.search(r'\{[^{}]*\}', tags_text, re.DOTALL)
-            matched_tags = self._sanitize_tags(
-                json.loads(json_match.group()) if json_match else {}
-            )
-        except (json.JSONDecodeError, ValueError):
-            matched_tags = {}
-
-        character = await self._vlm_recognize_character(provider_id, image_url)
-
-        desc_prompt = "请用一句话描述这张图片的主要内容，不超过30字。"
-        description = self._sanitize_generated_text(
-            await self._llm_generate_with_retry(provider_id, desc_prompt, [image_url]),
-            500,
-        )
-
-        return {"tags": matched_tags, "character": character, "description": description}
+        text = await self._llm_generate_with_retry(provider_id, match_prompt, [image_url])
+        # Accept a fenced JSON response, but reject malformed content instead of
+        # saving an apparently successful record with missing metadata.
+        text = text.strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
+        result = json.loads(text)
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("tags"), dict)
+            or not isinstance(result.get("character"), str)
+            or not isinstance(result.get("description"), str)
+            or not result["description"].strip()
+        ):
+            raise ValueError("图片分析返回的标签、角色或描述格式无效")
+        return {
+            "tags": self._sanitize_tags(result["tags"]),
+            "character": self._sanitize_generated_text(result["character"], 200) or "未知",
+            "description": self._sanitize_generated_text(result["description"], 500),
+        }
 
     async def _vlm_recognize_character(self, provider_id: str, image_url: str) -> str:
         char_prompt = """请识别这张图片中的角色名称（如果有）。
