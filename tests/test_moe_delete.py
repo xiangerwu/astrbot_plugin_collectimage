@@ -114,7 +114,7 @@ class MoeDeleteTests(unittest.TestCase):
 
         results = self._run(FakeEvent(), "delete " + str(img["id"]))
 
-        self.assertEqual(results[0].text, f"已删除 #{img['id']}")
+        self.assertEqual(results[0].text, f"已刪除 #{img['id']}")
         self.assertIsNone(self.plugin.db.get_image_by_id(img["id"]))
         self.assertFalse(os.path.exists(img["file_path"]))
         self.assertIsNone(self.plugin.db.find_similar_phash(phash, threshold=0))
@@ -122,12 +122,12 @@ class MoeDeleteTests(unittest.TestCase):
     def test_delete_reports_missing_ids(self):
         img = self._add(2)
         results = self._run(FakeEvent(), f"delete {img['id']} 999")
-        self.assertEqual(results[0].text, f"已删除 #{img['id']}；未找到 #999")
+        self.assertEqual(results[0].text, f"已刪除 #{img['id']}；未找到 #999")
 
     def test_non_admin_rejected(self):
         img = self._add(3)
         results = self._run(FakeEvent(admin=False), f"delete {img['id']}")
-        self.assertEqual(results[0].text, "仅管理员可删除图片")
+        self.assertEqual(results[0].text, "只有管理員可以刪除圖片")
         self.assertIsNotNone(self.plugin.db.get_image_by_id(img["id"]))
 
     def test_delete_without_reply_or_id_shows_usage(self):
@@ -143,7 +143,7 @@ class MoeDeleteTests(unittest.TestCase):
 
         results = self._run(FakeEvent([reply, Plain("/moe delete")]), "delete")
 
-        self.assertEqual(results[0].text, f"已删除 #{target['id']}")
+        self.assertEqual(results[0].text, f"已刪除 #{target['id']}")
         self.assertIsNone(self.plugin.db.get_image_by_id(target["id"]))
         self.assertIsNotNone(self.plugin.db.get_image_by_id(keep["id"]))
 
@@ -152,13 +152,13 @@ class MoeDeleteTests(unittest.TestCase):
         other = _make_art(os.path.join(self.tmp, "other.png"), seed=9, size=(200, 500))
         reply = Reply(id="1", chain=[Image.fromFileSystem(other)])
         results = self._run(FakeEvent([reply]), "delete")
-        self.assertEqual(results[0].text, "被引用的图片不在图库中")
+        self.assertEqual(results[0].text, "引用的圖片不在圖庫中")
 
     def test_delete_quoted_bot_message_by_id_text(self):
         img = self._add(7)
         reply = Reply(id="1", chain=[Plain(f"#{img['id']}")], message_str=f"#{img['id']}")
         results = self._run(FakeEvent([reply]), "delete")
-        self.assertEqual(results[0].text, f"已删除 #{img['id']}")
+        self.assertEqual(results[0].text, f"已刪除 #{img['id']}")
 
     def test_search_result_includes_id(self):
         img = self._add(8)

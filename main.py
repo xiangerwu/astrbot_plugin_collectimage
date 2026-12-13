@@ -111,7 +111,7 @@ class PublicOnlyResolver(AbstractResolver):
         await self._resolver.close()
 
 
-@register("astrbot_plugin_collectimage", "FineTortinita", "群聊图片收集插件", "v1.10.0+local.1")
+@register("astrbot_plugin_collectimage", "FineTortinita", "群組圖片收集外掛", "v1.10.0+local.3")
 class CollectImagePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -280,6 +280,8 @@ class CollectImagePlugin(Star):
         db_inserted = False
         
         try:
+            if not self.config.get("enable_llm_filter", True):
+                return
             if not local_path:
                 logger.warning("[CollectImage] 无法获取图片本地文件，跳过")
                 return
@@ -503,6 +505,8 @@ class CollectImagePlugin(Star):
         db_inserted = False
 
         try:
+            if not self.config.get("enable_llm_filter", True):
+                return
             tmp_path = await self._download_image_safely(image_url)
             file_hash = await asyncio.to_thread(self._calculate_hash, tmp_path)
 
@@ -882,14 +886,16 @@ class CollectImagePlugin(Star):
 
     def _jev_filter_enabled(self) -> bool:
         """jev 判定开关：需同时提供 API key（未启用时走原 LLM 筛选）"""
-        return bool(getattr(self.config, "jev_filter_api_key", ""))
+        return self.config.get("jev_filter_enabled") is True and bool(
+            (self.config.get("jev_filter_api_key") or "").strip()
+        )
 
     async def _jev_decide_valid_art(self, image_summary: str) -> Optional[bool]:
         """调用 Experiential Labs jev (System One) 判定图片是否为有效动漫绘画素材。
         返回 True/False，接口异常时返回 None（由调用方降级）。"""
-        api_key = str(getattr(self.config, "jev_filter_api_key", ""))
-        if not api_key:
+        if not self._jev_filter_enabled():
             return None
+        api_key = self.config["jev_filter_api_key"].strip()
         api_base = str(getattr(self.config, "jev_filter_api_base", "https://api.experientiallabs.ai/v1")).rstrip("/")
         threshold = self._get_positive_int_config("jev_filter_threshold", 50) / 100.0
         try:
@@ -1079,6 +1085,8 @@ class CollectImagePlugin(Star):
 
     @filter.event_message_type(EventMessageType.GROUP_MESSAGE)
     async def on_group_message(self, event: AstrMessageEvent, **kwargs):
+        if not self.config.get("enable_llm_filter", True):
+            return
         group_id = str(event.get_group_id()).strip()
         allowed_groups = _normalize_allowed_groups(
             self.config.get("allowed_groups", [])
@@ -1369,6 +1377,11 @@ class CollectImagePlugin(Star):
 
         vlm_character_text 为空时按需单独调用 VLM 识别角色。
         """
+        if event is not None and not self.config.get("enable_llm_content", True):
+            return {
+                "character": "[]", "confirmed": 0, "ai_detect": "false",
+                "person_count": 0, "confirmed_count": 0, "source": "none",
+            }
         char_result = await self.recognize_character_from_file(file_path)
         all_results = char_result.get("all_results", []) or []
         person_count = len(all_results)
@@ -1418,13 +1431,15 @@ class CollectImagePlugin(Star):
         }
 
     async def analyze_image(self, image_url: str, event: AstrMessageEvent) -> dict:
+        if event is not None and not self.config.get("enable_llm_content", True):
+            return {"filter_result": "有效", "reason": "", "tags": {}, "character": "", "description": ""}
         try:
             provider_id = await self._get_provider_id(event)
 
-            filter_prompt = getattr(self.config, "filter_prompt", "") or """请判断这张图片是否是有效的绘画素材。
-有效：有人物、角色、场景、物品等具体内容的动漫风格绘画、插画 CG、漫画、游戏立绘等人工绘制的图片。
-无效：照片、漫画，写实图片、截图、表情包、大段文字、二维码、UI界面、广告图、纯文字图片、模板图等无意义内容。
-请直接回答"有效"或"无效"，，无需其他解释。"""
+            filter_prompt = getattr(self.config, "filter_prompt", "") or """請判斷這張圖片是否為有效的繪畫素材。
+有效：有人物、角色、場景、物品等具體內容的動漫風格繪畫、插畫、CG、漫畫、遊戲立繪等手繪圖片。
+無效：照片、漫畫、寫實圖片、螢幕截圖、貼圖、大段文字、QR Code、使用者介面、廣告圖、純文字圖片、範本等。
+請直接回答「有效」或「無效」，無須解釋。"""
 
             # 先生成图片内容描述（jev 是文本判定模型，需要 VLM 先读图）
             jev_summary = ""
@@ -1461,7 +1476,7 @@ class CollectImagePlugin(Star):
             filter_result = await self._llm_generate_with_retry(provider_id, filter_prompt, [image_url])
             logger.info(f"[CollectImage] 筛选结果: {filter_result}")
 
-            if "无效" in filter_result:
+            if "无效" in filter_result or "無效" in filter_result:
                 return {
                     "filter_result": "无效",
                     "reason": filter_result,
@@ -1740,14 +1755,14 @@ class CollectImagePlugin(Star):
 
     async def _handle_moe_delete(self, event: AstrMessageEvent, rest: str):
         if not event.is_admin():
-            yield event.plain_result("仅管理员可删除图片").stop_event()
+            yield event.plain_result("只有管理員可以刪除圖片").stop_event()
             return
 
-        usage = "用法：引用图片消息发送 /moe delete，或 /moe delete <编号> [编号...]"
+        usage = "用法：引用圖片訊息並傳送 /moe delete，或輸入 /moe delete <編號> [編號...]"
         if rest:
             image_ids, invalid = _parse_image_ids(rest)
             if invalid or not image_ids:
-                yield event.plain_result(f"无法识别的编号：{' '.join(invalid) or rest}\n{usage}").stop_event()
+                yield event.plain_result(f"無法辨識的編號：{' '.join(invalid) or rest}\n{usage}").stop_event()
                 return
         else:
             quoted, image_ids = await self._find_quoted_image_ids(event)
@@ -1755,11 +1770,11 @@ class CollectImagePlugin(Star):
                 yield event.plain_result(usage).stop_event()
                 return
             if not image_ids:
-                yield event.plain_result("被引用的图片不在图库中").stop_event()
+                yield event.plain_result("引用的圖片不在圖庫中").stop_event()
                 return
 
         if len(image_ids) > MOE_DELETE_MAX_IDS:
-            yield event.plain_result(f"单次最多删除 {MOE_DELETE_MAX_IDS} 张图片").stop_event()
+            yield event.plain_result(f"一次最多刪除 {MOE_DELETE_MAX_IDS} 張圖片").stop_event()
             return
 
         deleted, missing = [], []
@@ -1768,7 +1783,7 @@ class CollectImagePlugin(Star):
 
         parts = []
         if deleted:
-            parts.append("已删除 " + "、".join(f"#{i}" for i in deleted))
+            parts.append("已刪除 " + "、".join(f"#{i}" for i in deleted))
         if missing:
             parts.append("未找到 " + "、".join(f"#{i}" for i in missing))
         yield event.plain_result("；".join(parts)).stop_event()
@@ -1781,7 +1796,7 @@ class CollectImagePlugin(Star):
 
     @filter.command("moe", alias={"/moe"})
     async def moe(self, event: AstrMessageEvent, args: GreedyStr):
-        """搜索角色或标签的图片（模糊匹配+随机）；/moe delete 删除图片"""
+        """依角色或標籤搜尋並隨機傳回圖片，使用 /moe delete 刪除圖片"""
         event.stop_event()
 
         delete_args = _parse_moe_delete_args(args)
@@ -1795,7 +1810,7 @@ class CollectImagePlugin(Star):
         if not kw:
             results = self.db.search_all_random_with_alias(keyword="", limit=1)
             if not results:
-                yield event.plain_result("暂无图片").stop_event()
+                yield event.plain_result("圖庫中還沒有圖片").stop_event()
                 return
             for img in results:
                 yield self._moe_image_result(event, img)
@@ -1803,12 +1818,12 @@ class CollectImagePlugin(Star):
 
         if kw == "stats":
             total = self.db.count_images()
-            yield event.plain_result(f"📊 图片收集统计\n\n共收集 {total} 张图片").stop_event()
+            yield event.plain_result(f"📊 圖片收集統計\n\n共收錄 {total} 張圖片").stop_event()
             return
 
         if self.db.count_images() == 0:
             yield event.plain_result(
-                "图库为空，请先在插件配置的 allowed_groups 中添加群号，再发送图片进行收集。"
+                "圖庫中還沒有圖片。請確認已啟用自動收圖，並將群組編號加入外掛設定的 allowed_groups，再傳送圖片。"
             ).stop_event()
             return
         
@@ -1820,7 +1835,7 @@ class CollectImagePlugin(Star):
             results = self.db.search_all_random_with_alias(keyword=kw, limit=count)
         
         if not results:
-            yield event.plain_result(f"未找到包含「{kw}」的图片").stop_event()
+            yield event.plain_result(f"找不到包含「{kw}」的圖片").stop_event()
             return
 
         for img in results:

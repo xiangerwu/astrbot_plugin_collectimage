@@ -1,7 +1,7 @@
 name: astrbot_plugin_collectimage
 display_name: ImageTagger
-desc: 自动识别群聊图片内容、提取标签和角色，并实现本地持久化存储与检索。
-version: v1.10.0+local.2
+desc: 自動收集群組圖片、辨識角色並產生標籤，支援本機儲存與搜尋。
+version: v1.10.0+local.3
 author: FineTortinita
 repo: https://github.com/FineTortinita/astrbot_plugin_collectimage
 support_platforms:

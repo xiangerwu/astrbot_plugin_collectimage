@@ -9,7 +9,8 @@ import re
 import tempfile
 import types
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
+from typing import Optional
 
 from PIL import Image as PILImage
 
@@ -19,6 +20,9 @@ def load_analysis_class():
     tree = ast.parse(source.read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CollectImagePlugin")
     names = {
+        "on_group_message", "_process_image_task", "_do_process_single_image",
+        "_do_process_forward_image", "analyze_image", "identify_characters",
+        "_jev_filter_enabled", "_jev_decide_valid_art",
         "_VLM_SUPPORTED_FORMATS",
         "_needs_vlm_format_conversion",
         "_convert_image_for_vlm_sync",
@@ -36,6 +40,9 @@ def load_analysis_class():
         if getattr(n, "name", None) in names
         or (isinstance(n, ast.Assign) and any(getattr(t, "id", None) in names for t in n.targets))
     ]
+    for method in cls.body:
+        if getattr(method, "name", None) == "on_group_message":
+            method.decorator_list = []
     namespace = {
         "asyncio": asyncio,
         "json": json,
@@ -43,7 +50,8 @@ def load_analysis_class():
         "os": os,
         "re": re,
         "tempfile": tempfile,
-        "Optional": object,
+        "Optional": Optional,
+        "AstrMessageEvent": object,
         "PILImage": PILImage,
     }
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), str(source), "exec"), namespace)
@@ -53,7 +61,61 @@ def load_analysis_class():
 class CombinedAnalysisTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.plugin = load_analysis_class()()
+        self.plugin.config = {"allowed_groups": ["1"], "jev_filter_api_key": "test"}
         self.plugin.tags_library = {"hair": [{"name": "long_hair", "cn": "长发"}]}
+
+    async def test_disabled_collection_skips_messages_and_queued_images(self):
+        plugin = self.plugin
+        plugin.config["enable_llm_filter"] = False
+        event = Mock()
+        event.get_group_id.return_value = "1"
+        await plugin.on_group_message(event)
+        event.get_messages.assert_not_called()
+        plugin._queued_image_ids = {"single", "forward"}
+        plugin._check_image_size = Mock()
+        plugin._download_image_safely = AsyncMock()
+        for kind in ("single", "forward"):
+            await plugin._process_image_task(dict(
+                type=kind, image_id=kind, event=event, group_id="1",
+                sender_id="2", local_path="fixture.png", image_url="fixture.png",
+            ))
+        self.assertFalse(plugin._queued_image_ids)
+        plugin._check_image_size.assert_not_called()
+        plugin._download_image_safely.assert_not_awaited()
+
+    async def test_disabled_content_skips_all_automatic_model_calls(self):
+        plugin = self.plugin
+        plugin.config.update(enable_llm_content=False, jev_filter_enabled=True)
+        plugin._get_provider_id = AsyncMock()
+        plugin.recognize_character_from_file = AsyncMock()
+        plugin._jev_decide_valid_art = AsyncMock()
+        event = object()
+        result = await plugin.analyze_image("fixture.png", event)
+        self.assertEqual((result["filter_result"], result["tags"], result["description"]), ("有效", {}, ""))
+        ident = await plugin.identify_characters("fixture.png", result["character"], event)
+        self.assertEqual(ident["character"], "[]")
+        plugin._get_provider_id.assert_not_awaited()
+        plugin.recognize_character_from_file.assert_not_awaited()
+        plugin._jev_decide_valid_art.assert_not_awaited()
+
+    async def test_jev_requires_switch_and_nonblank_key_and_falls_back(self):
+        plugin = self.plugin
+        plugin._get_provider_id = AsyncMock(return_value="provider")
+        plugin._llm_generate_with_retry = AsyncMock(return_value="無效")
+        for enabled, key in [(False, "test"), (True, " "), (True, "")]:
+            plugin.config.update(jev_filter_enabled=enabled, jev_filter_api_key=key)
+            self.assertIsNone(await plugin._jev_decide_valid_art("summary"))
+        plugin._jev_decide_valid_art = AsyncMock(return_value=None)
+        plugin.config.update(jev_filter_enabled=False, jev_filter_api_key="test")
+        result = await plugin.analyze_image("fixture.png", object())
+        self.assertEqual(result["filter_result"], "无效")
+        plugin._jev_decide_valid_art.assert_not_awaited()
+        plugin._llm_generate_with_retry.assert_awaited_once()
+        plugin.config["jev_filter_enabled"] = True
+        plugin._llm_generate_with_retry.side_effect = ["summary", "无效"]
+        result = await plugin.analyze_image("fixture.png", object())
+        plugin._jev_decide_valid_art.assert_awaited_once_with("summary")
+        self.assertEqual(result["filter_result"], "无效")
 
     async def test_one_call_preserves_metadata_and_sanitizes_tags(self):
         self.plugin._llm_generate_with_retry = AsyncMock(return_value=json.dumps({

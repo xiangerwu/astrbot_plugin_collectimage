@@ -47,7 +47,7 @@ class WebUILogHandler(logging.Handler):
 
 # 缩略图默认配置（可被配置覆盖）
 DEFAULT_THUMBNAIL_SIZE = 300
-DEFAULT_THUMBNAIL_CACHE_SIZE = 500
+# thumbnail_cache_size 僅保留供舊設定使用，磁碟快取沒有張數上限。
 THUMBNAIL_CACHE_DIR = None
 
 
